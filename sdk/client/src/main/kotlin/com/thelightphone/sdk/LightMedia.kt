@@ -57,6 +57,11 @@ class LightMedia internal constructor(private val androidContext: Context) {
         val truncated: Boolean,
     )
 
+    data class VideoThumbnail(
+        val bitmap: ImageBitmap?,
+        val durationSeconds: Int?,
+    )
+
     fun loadImages(limit: Int = MAX_LISTED): Library<Item.Image> =
         load(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image", limit, Item::Image)
 
@@ -72,7 +77,10 @@ class LightMedia internal constructor(private val androidContext: Context) {
     suspend fun decodeImage(item: Item.Image, targetPx: Int = MAX_IMAGE_EDGE): ImageBitmap? =
         withContext(Dispatchers.IO) { decodeImageBytes(item, targetPx) }
 
-    suspend fun decodeVideoThumbnail(item: Item.Video, targetPx: Int = MAX_IMAGE_EDGE): ImageBitmap? =
+    /** [VideoThumbnail.durationSeconds] rides along since it's already reading the same
+     *  retriever session as the frame itself - a second call just to get the duration
+     *  would reopen and reparse the whole container for free data this one already has. */
+    suspend fun decodeVideoThumbnail(item: Item.Video, targetPx: Int = MAX_IMAGE_EDGE): VideoThumbnail =
         withContext(Dispatchers.IO) { decodeVideoThumbnailBytes(item, targetPx) }
 
     /**
@@ -222,18 +230,22 @@ class LightMedia internal constructor(private val androidContext: Context) {
         return bitmap.asImageBitmap()
     }
 
-    private fun decodeVideoThumbnailBytes(item: Item.Video, targetPx: Int): ImageBitmap? {
+    private fun decodeVideoThumbnailBytes(item: Item.Video, targetPx: Int): VideoThumbnail {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(androidContext, contentUri(item))
-            retriever.getScaledFrameAtTime(
+            val bitmap = retriever.getScaledFrameAtTime(
                 0L,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                 targetPx,
                 targetPx,
             )?.asImageBitmap()
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+            VideoThumbnail(bitmap, durationMs?.let { (it / 1000).toInt() })
         } catch (_: Exception) {
-            null
+            VideoThumbnail(bitmap = null, durationSeconds = null)
         } finally {
             retriever.release()
         }
