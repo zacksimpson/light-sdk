@@ -3,6 +3,7 @@ package com.thelightphone.sdk
 import android.content.ContentUris
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import android.widget.VideoView
@@ -34,17 +35,20 @@ class LightMedia internal constructor(private val androidContext: Context) {
         val id: Long
         val name: String
         val sizeBytes: Long
+        val dateAddedEpochSeconds: Long
 
         data class Image(
             override val id: Long,
             override val name: String,
             override val sizeBytes: Long,
+            override val dateAddedEpochSeconds: Long = 0,
         ) : Item
 
         data class Video(
             override val id: Long,
             override val name: String,
             override val sizeBytes: Long,
+            override val dateAddedEpochSeconds: Long = 0,
         ) : Item
     }
 
@@ -59,8 +63,17 @@ class LightMedia internal constructor(private val androidContext: Context) {
     fun loadVideos(limit: Int = MAX_LISTED): Library<Item.Video> =
         load(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video", limit, Item::Video)
 
-    suspend fun decodeImage(item: Item.Image): ImageBitmap? =
-        withContext(Dispatchers.IO) { decodeImageBytes(item) }
+    /**
+     * [targetPx] bounds the longest edge of the decoded bitmap - pass the actual
+     * on-screen size (e.g. a grid tile) rather than the default full size, since
+     * decoding and holding a full-size bitmap for a small thumbnail wastes both
+     * time and memory.
+     */
+    suspend fun decodeImage(item: Item.Image, targetPx: Int = MAX_IMAGE_EDGE): ImageBitmap? =
+        withContext(Dispatchers.IO) { decodeImageBytes(item, targetPx) }
+
+    suspend fun decodeVideoThumbnail(item: Item.Video, targetPx: Int = MAX_IMAGE_EDGE): ImageBitmap? =
+        withContext(Dispatchers.IO) { decodeVideoThumbnailBytes(item, targetPx) }
 
     /**
      * opens video or image [item] and passes the raw bytes to [block]
@@ -130,12 +143,13 @@ class LightMedia internal constructor(private val androidContext: Context) {
         collection: Uri,
         singular: String,
         limit: Int,
-        itemFactory: (id: Long, name: String, sizeBytes: Long) -> T,
+        itemFactory: (id: Long, name: String, sizeBytes: Long, dateAddedEpochSeconds: Long) -> T,
     ): Library<T> {
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_ADDED,
         )
         val items = mutableListOf<T>()
         var truncated = false
@@ -150,21 +164,38 @@ class LightMedia internal constructor(private val androidContext: Context) {
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val sizeColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+            val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
             while (cursor.moveToNext()) {
                 if (items.size == limit) {
                     truncated = true
                     break
                 }
                 val id = cursor.getLong(idColumn)
+                // MediaStore's own SIZE column can still read 0 for a file whose row hasn't
+                // been rescanned yet (seen right after capture); the file on disk is already
+                // complete, so fall back to its real length instead of showing 0.
+                val reportedSize = cursor.getLong(sizeColumn)
+                val sizeBytes = if (reportedSize > 0) {
+                    reportedSize
+                } else {
+                    actualSizeBytes(ContentUris.withAppendedId(collection, id))
+                }
                 items += itemFactory(
                     id,
                     cursor.getString(nameColumn) ?: "$singular $id",
-                    cursor.getLong(sizeColumn),
+                    sizeBytes,
+                    cursor.getLong(dateColumn),
                 )
             }
         } ?: return Library(emptyList(), truncated = false)
 
         return Library(items, truncated)
+    }
+
+    private fun actualSizeBytes(uri: Uri): Long = try {
+        androidContext.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+    } catch (_: FileNotFoundException) {
+        0L
     }
 
     private fun contentUri(item: Item): Uri {
@@ -175,7 +206,7 @@ class LightMedia internal constructor(private val androidContext: Context) {
         return ContentUris.withAppendedId(collection, item.id)
     }
 
-    private fun decodeImageBytes(item: Item.Image): ImageBitmap? {
+    private fun decodeImageBytes(item: Item.Image, targetPx: Int): ImageBitmap? {
         val uri = contentUri(item)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         androidContext.contentResolver.openInputStream(uri)?.use { input ->
@@ -183,12 +214,29 @@ class LightMedia internal constructor(private val androidContext: Context) {
         }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val options = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, MAX_IMAGE_EDGE)
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, targetPx)
         }
         val bitmap = androidContext.contentResolver.openInputStream(uri)?.use { input ->
             BitmapFactory.decodeStream(input, null, options)
         } ?: return null
         return bitmap.asImageBitmap()
+    }
+
+    private fun decodeVideoThumbnailBytes(item: Item.Video, targetPx: Int): ImageBitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(androidContext, contentUri(item))
+            retriever.getScaledFrameAtTime(
+                0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                targetPx,
+                targetPx,
+            )?.asImageBitmap()
+        } catch (_: Exception) {
+            null
+        } finally {
+            retriever.release()
+        }
     }
 
     private companion object {

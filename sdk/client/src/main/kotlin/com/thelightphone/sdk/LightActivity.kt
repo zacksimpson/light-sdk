@@ -321,6 +321,7 @@ class SealedLightContext(internal val androidContext: Context) {
     val fileShare: LightFileShare by lazy { LightFileShare(androidContext) }
     val notifications: LightNotifications by lazy { LightNotifications(androidContext) }
     val media: LightMedia by lazy { LightMedia(androidContext) }
+    val clipboard: LightClipboard by lazy { LightClipboard(androidContext) }
     val contacts: LightContacts by lazy { LightContacts(androidContext) }
     val connectivity: LightConnectivity by lazy { LightConnectivity(androidContext) }
     val textEntry: LightTextEntry by lazy { LightTextEntry(androidContext) }
