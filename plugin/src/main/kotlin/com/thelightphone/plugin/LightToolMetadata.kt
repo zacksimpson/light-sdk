@@ -211,6 +211,9 @@ object LightToolPolicy {
         "android.permission.ACCESS_FINE_LOCATION",
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.NFC",
+        // not grantable through the normal runtime permission flow - see
+        // SealedLightContext.putSecureSettingInt's doc comment for why a tool would need it.
+        "android.permission.WRITE_SECURE_SETTINGS",
     )
 
     const val DETACHED_AUDIO: String = "detached-audio"

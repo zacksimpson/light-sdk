@@ -326,6 +326,27 @@ class SealedLightContext(internal val androidContext: Context) {
     val connectivity: LightConnectivity by lazy { LightConnectivity(androidContext) }
     val textEntry: LightTextEntry by lazy { LightTextEntry(androidContext) }
     fun readAsset(path: String): ByteArray = androidContext.assets.open(path).use { it.readBytes() }
+
+    // nothing else in light-sdk exposes a supported way to opt a tool into color - LightOS
+    // keeps a systemwide grayscale filter (the accessibility daltonizer, simulate-monochromacy
+    // mode) on everywhere except Camera/Album. these are thin Settings.Secure wrappers so a
+    // tool can toggle that filter off while it's showing photos/video, same as Beam and
+    // photos-tool both need. requires WRITE_SECURE_SETTINGS, which isn't grantable through the
+    // normal runtime permission flow - see android.permission.WRITE_SECURE_SETTINGS in each
+    // tool's own lighttool.toml and README for the one-time adb grant.
+    fun getSecureSettingInt(key: String, default: Int): Int =
+        try {
+            android.provider.Settings.Secure.getInt(androidContext.contentResolver, key, default)
+        } catch (_: SecurityException) {
+            default
+        }
+
+    fun putSecureSettingInt(key: String, value: Int): Boolean =
+        try {
+            android.provider.Settings.Secure.putInt(androidContext.contentResolver, key, value)
+        } catch (_: SecurityException) {
+            false
+        }
 }
 /**
  * Wrapper class to pass around an instance of LightActivity without exposing it to
