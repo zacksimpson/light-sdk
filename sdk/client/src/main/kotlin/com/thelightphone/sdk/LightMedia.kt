@@ -2,8 +2,15 @@ package com.thelightphone.sdk
 
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.ExifInterface
+import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.MediaStore
 import android.widget.VideoView
@@ -27,8 +34,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
 
 class LightMedia internal constructor(private val androidContext: Context) {
     sealed interface Item {
@@ -82,6 +92,23 @@ class LightMedia internal constructor(private val androidContext: Context) {
      *  would reopen and reparse the whole container for free data this one already has. */
     suspend fun decodeVideoThumbnail(item: Item.Video, targetPx: Int = MAX_IMAGE_EDGE): VideoThumbnail =
         withContext(Dispatchers.IO) { decodeVideoThumbnailBytes(item, targetPx) }
+
+    /**
+     * copies [item] into the app's cache dir with privacy-sensitive metadata
+     * stripped out - EXIF (GPS included) for images, container-level metadata
+     * (also including any location) for videos - and returns that cleaned file.
+     * the caller deletes it once it's done.
+     */
+    suspend fun exportStripped(item: Item): File? = withContext(Dispatchers.IO) {
+        try {
+            when (item) {
+                is Item.Image -> stripImage(item)
+                is Item.Video -> stripVideo(item)
+            }
+        } catch (_: FileNotFoundException) {
+            null
+        }
+    }
 
     /**
      * opens video or image [item] and passes the raw bytes to [block]
@@ -230,6 +257,113 @@ class LightMedia internal constructor(private val androidContext: Context) {
         return bitmap.asImageBitmap()
     }
 
+    private fun stripImage(item: Item.Image): File {
+        val uri = contentUri(item)
+        val orientation = androidContext.contentResolver.openInputStream(uri)?.use { input ->
+            ExifInterface(input).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+        val bitmap = androidContext.contentResolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input)
+        } ?: throw FileNotFoundException()
+        // baking the orientation into the pixels (instead of just dropping the tag)
+        // keeps the photo right-side up once its EXIF is gone.
+        val rotated = rotateToMatchExif(bitmap, orientation)
+        val out = File.createTempFile("beam_stripped_", ".jpg", androidContext.cacheDir)
+        FileOutputStream(out).use { stream -> rotated.compress(Bitmap.CompressFormat.JPEG, 92, stream) }
+        if (rotated !== bitmap) bitmap.recycle()
+        rotated.recycle()
+        return out
+    }
+
+    private fun rotateToMatchExif(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    /**
+     * rewrites [item]'s container from scratch, copying each track's samples
+     * across unchanged - no re-encode, so no quality loss - which drops whatever
+     * metadata atoms (maker info, location) the original file carried, since
+     * [MediaMuxer] only ever writes what we tell it to.
+     */
+    private fun stripVideo(item: Item.Video): File {
+        val uri = contentUri(item)
+        val rotationDegrees = MediaMetadataRetriever().let { retriever ->
+            try {
+                retriever.setDataSource(androidContext, uri)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            } finally {
+                retriever.release()
+            }
+        }
+
+        val extractor = MediaExtractor()
+        extractor.setDataSource(androidContext, uri, null)
+        val out = File.createTempFile("beam_stripped_", ".mp4", androidContext.cacheDir)
+        val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxerStarted = false
+        try {
+            var bufferSize = COPY_BUFFER_BYTES
+            val outputTrackForInput = IntArray(extractor.trackCount)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    bufferSize = maxOf(bufferSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+                outputTrackForInput[i] = muxer.addTrack(format)
+                extractor.selectTrack(i)
+            }
+            if (rotationDegrees != 0) muxer.setOrientationHint(rotationDegrees)
+            muxer.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(bufferSize)
+            val bufferInfo = MediaCodec.BufferInfo()
+            while (true) {
+                buffer.clear()
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                bufferInfo.offset = 0
+                bufferInfo.size = size
+                bufferInfo.presentationTimeUs = extractor.sampleTime
+                bufferInfo.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                muxer.writeSampleData(outputTrackForInput[extractor.sampleTrackIndex], buffer, bufferInfo)
+                extractor.advance()
+            }
+        } finally {
+            if (muxerStarted) {
+                try {
+                    muxer.stop()
+                } catch (_: Exception) {
+                    // already failed upstream - don't let a stop-time error hide it
+                }
+            }
+            muxer.release()
+            extractor.release()
+        }
+        return out
+    }
+
     private fun decodeVideoThumbnailBytes(item: Item.Video, targetPx: Int): VideoThumbnail {
         val retriever = MediaMetadataRetriever()
         return try {
@@ -254,6 +388,7 @@ class LightMedia internal constructor(private val androidContext: Context) {
     private companion object {
         const val MAX_LISTED = 100
         const val MAX_IMAGE_EDGE = 1080
+        const val COPY_BUFFER_BYTES = 1 * 1024 * 1024
 
         fun sampleSize(width: Int, height: Int, maxEdge: Int): Int {
             var sample = 1
