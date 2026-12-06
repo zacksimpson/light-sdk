@@ -243,18 +243,23 @@ class LightMedia internal constructor(private val androidContext: Context) {
 
     private fun decodeImageBytes(item: Item.Image, targetPx: Int): ImageBitmap? {
         val uri = contentUri(item)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        androidContext.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, bounds)
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            androidContext.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, targetPx)
+            }
+            val bitmap = androidContext.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, options)
+            } ?: return null
+            bitmap.asImageBitmap()
+        } catch (_: FileNotFoundException) {
+            // the item was deleted from the library after we last saw it
+            null
         }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, targetPx)
-        }
-        val bitmap = androidContext.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, options)
-        } ?: return null
-        return bitmap.asImageBitmap()
     }
 
     private fun stripImage(item: Item.Image): File {
